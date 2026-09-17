@@ -212,33 +212,82 @@ fn apply_key(cfg: &mut Config, key: &str, val: &str) {
     cfg.speed_min = cfg.speed_min.max(0.5);
 }
 
-/// Map a color name or `#RRGGBB` to (head, trail) RGB. Head is the bright leader,
-/// trail is the color the falling tail fades through.
-fn resolve_color(s: &str) -> Option<((u8, u8, u8), (u8, u8, u8))> {
-    Some(match s.trim().to_lowercase().as_str() {
-        "green" => ((220, 255, 220), (0, 255, 40)),
-        "amber" | "orange" => ((255, 240, 200), (255, 176, 0)),
-        "cyan" | "blue" => ((210, 255, 255), (0, 255, 210)),
-        "white" => ((255, 255, 255), (170, 170, 170)),
-        "red" | "crimson" => ((255, 210, 210), (255, 40, 40)),
-        "purple" | "magenta" => ((245, 210, 255), (200, 0, 255)),
-        hex => {
-            let h = hex.trim_start_matches('#');
-            if h.len() != 6 {
-                return None;
+/// An 8-bit RGB triple, and a color theme's `(head, trail)` pair.
+type Rgb = (u8, u8, u8);
+type Theme = (Rgb, Rgb);
+
+/// Built-in color themes: `(names, head, trail)`. The first name is canonical and
+/// the rest are aliases. `head` is the bright leader glyph at the tip of a column;
+/// `trail` is the saturated color the falling tail fades through.
+///
+/// Heads are the trail hue pushed most of the way to white so the leader reads as
+/// "hot" rather than as a second color — keep that relationship when adding a theme.
+const PALETTES: &[(&[&str], Rgb, Rgb)] = &[
+    (&["green", "matrix"], (220, 255, 220), (0, 255, 40)),
+    (&["blue"], (205, 225, 255), (40, 110, 255)),
+    (&["cyan"], (210, 255, 255), (0, 255, 210)),
+    (&["ice"], (235, 248, 255), (140, 200, 255)),
+    (&["purple", "violet"], (245, 210, 255), (200, 0, 255)),
+    (&["magenta"], (255, 210, 240), (255, 0, 150)),
+    (&["pink"], (255, 220, 240), (255, 90, 170)),
+    (&["red", "crimson"], (255, 210, 210), (255, 40, 40)),
+    (&["orange"], (255, 225, 190), (255, 110, 0)),
+    (&["amber"], (255, 240, 200), (255, 176, 0)),
+    (&["gold", "yellow"], (255, 245, 215), (255, 215, 0)),
+    (&["lime"], (240, 255, 210), (160, 255, 0)),
+    (&["white", "mono"], (255, 255, 255), (170, 170, 170)),
+];
+
+/// Every accepted theme name, canonical ones first with their aliases in
+/// parentheses — used by `--color list` and by the error shown for a bad value.
+fn palette_names() -> String {
+    PALETTES
+        .iter()
+        .map(|(names, _, _)| {
+            if names.len() > 1 {
+                format!("{} ({})", names[0], names[1..].join(", "))
+            } else {
+                names[0].to_string()
             }
-            let r = u8::from_str_radix(&h[0..2], 16).ok()?;
-            let g = u8::from_str_radix(&h[2..4], 16).ok()?;
-            let b = u8::from_str_radix(&h[4..6], 16).ok()?;
-            // head = the trail color brightened halfway toward white
-            let head = (
-                ((r as u16 + 255) / 2) as u8,
-                ((g as u16 + 255) / 2) as u8,
-                ((b as u16 + 255) / 2) as u8,
-            );
-            (head, (r, g, b))
-        }
-    })
+        })
+        .collect::<Vec<_>>()
+        .join("\n  ")
+}
+
+/// Parse `RRGGBB` / `#RRGGBB` into an RGB triple.
+fn parse_hex(s: &str) -> Option<Rgb> {
+    let h = s.trim().trim_start_matches('#');
+    if h.len() != 6 {
+        return None;
+    }
+    Some((
+        u8::from_str_radix(&h[0..2], 16).ok()?,
+        u8::from_str_radix(&h[2..4], 16).ok()?,
+        u8::from_str_radix(&h[4..6], 16).ok()?,
+    ))
+}
+
+/// Map a theme name or hex value to `(head, trail)` RGB. Accepts:
+///   * a name from `PALETTES` (`green`, `blue`, `orange`, ...)
+///   * `#RRGGBB` — the trail color; the head is derived halfway toward white
+///   * `#RRGGBB/#RRGGBB` — an explicit `head/trail` pair, for full control
+fn resolve_color(s: &str) -> Option<Theme> {
+    let key = s.trim().to_lowercase();
+    if let Some((_, head, trail)) = PALETTES.iter().find(|(names, _, _)| names.contains(&key.as_str())) {
+        return Some((*head, *trail));
+    }
+    // explicit head/trail pair
+    if let Some((h, t)) = key.split_once('/') {
+        return Some((parse_hex(h)?, parse_hex(t)?));
+    }
+    let trail = parse_hex(&key)?;
+    // head = the trail color brightened halfway toward white
+    let head = (
+        ((trail.0 as u16 + 255) / 2) as u8,
+        ((trail.1 as u16 + 255) / 2) as u8,
+        ((trail.2 as u16 + 255) / 2) as u8,
+    );
+    Some((head, trail))
 }
 
 /// Resolve a charset preset name to its characters, or treat the value as a
@@ -1198,7 +1247,10 @@ OPTIONS:
         --fps <N>           Frames per second
         --font-size <PX>    Glyph size (bigger = sparser rain)
         --speed <MIN-MAX>   Fall speed range in rows/sec (e.g. 4-20)
-        --color <C>         green|amber|cyan|red|purple|white|#RRGGBB
+        --color <C>         Color theme: green|blue|cyan|ice|purple|magenta|pink|
+                            red|orange|amber|gold|lime|white, or #RRGGBB
+                            (or #RRGGBB/#RRGGBB for head/trail).
+                            `--color list` prints them all.
         --charset <C>       ascii|alnum|binary|digits|katakana|<literal chars>
         --style <S>         classic | neo  (neo = bloom + katakana)
         --glow / --no-glow  Toggle additive bloom
@@ -1397,6 +1449,16 @@ fn main() {
             }
             "--color" => {
                 let v = next_val(&args, &mut i, "--color requires a value");
+                // `--color list` is a discovery aid: print the themes and exit.
+                if matches!(v.trim().to_lowercase().as_str(), "list" | "help") {
+                    println!("Color themes:\n  {}\n\nAlso accepted: #RRGGBB (trail color, head derived)\n               #RRGGBB/#RRGGBB (explicit head/trail)", palette_names());
+                    return;
+                }
+                // Unlike the config file, a bad CLI value is a hard error — a typo
+                // here would otherwise silently fall back to green.
+                if resolve_color(&v).is_none() {
+                    die(&format!("unknown color '{v}' — try `--color list`"));
+                }
                 apply_key(&mut cfg, "color", &v);
             }
             "--charset" => {

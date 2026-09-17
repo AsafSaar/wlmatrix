@@ -22,8 +22,9 @@ render fullscreen. Going native + CPU-only was the only reliable path. See
 
 ## What it does
 
-- Fills the screen with falling green "Matrix" rain — bright white leaders,
-  green trails that fade out.
+- Fills the screen with falling "Matrix" rain — bright leaders, trails that fade
+  out. Green by default, with 12 other palettes (blue, red, orange, purple, …)
+  or any custom `#RRGGBB` — see [Colors](#colors).
 - True fullscreen as a real Wayland surface (no resize/compositor glitches).
 - Dismisses instantly on any keypress, mouse movement, or click.
 - Hidden mouse cursor while running (it's a fullscreen surface that exits the
@@ -276,7 +277,7 @@ fps        = 30         # animation frame rate
 font_size  = 26         # glyph size; bigger = sparser rain
 speed_min  = 6          # fall-speed range, rows/sec
 speed_max  = 24
-color      = "green"    # green|amber|cyan|red|purple|white|"#RRGGBB"
+color      = "green"    # palette name, "#RRGGBB", or "#RRGGBB/#RRGGBB"
 charset    = "ascii"    # ascii|alnum|binary|digits|katakana|"<literal>"
 # mask     = "/path/to/pic.png"   # hide an image in the rain (luminance × alpha)
 # mask_text = "WAKE UP"           # ...or a line of text (used if `mask` unset)
@@ -294,13 +295,40 @@ mask_contrast  = 0.0    # dim rain outside the figure (0 = off; try 0.4–0.6)
 | `fps` | `30` | 1–240 |
 | `font_size` | `26` | pixels; controls rain density |
 | `speed_min` / `speed_max` | `6` / `24` | rows per second |
-| `color` | `green` | preset name or `#RRGGBB` |
+| `color` | `green` | palette name, `#RRGGBB`, or `#RRGGBB/#RRGGBB` — see [Colors](#colors) |
 | `charset` | `ascii` | preset or literal; `katakana` auto-loads a CJK font |
 | `mask` | *(none)* | PNG hidden in the rain; any size/format, luminance × alpha |
 | `mask_text` | *(none)* | text hidden in the rain (used only if `mask` is unset) |
 | `mask_intensity` | `0.85` | 0–1; how strongly the hidden image glows (lower ≈ subtler) |
 | `mask_contrast` | `0.0` | 0–1; dim rain outside the figure for figure-ground (0 = off) |
 | `font` | *(auto)* | force a specific `.ttf`/`.ttc` |
+
+### Colors
+
+Thirteen built-in palettes, each a `head` (the bright leader glyph) and a `trail`
+(the color the tail fades through):
+
+| | | |
+|---|---|---|
+| `green` *(default, alias `matrix`)* | `blue` | `cyan` |
+| `ice` | `purple` *(alias `violet`)* | `magenta` |
+| `pink` | `red` *(alias `crimson`)* | `orange` |
+| `amber` | `gold` *(alias `yellow`)* | `lime` |
+| `white` *(alias `mono`)* | | |
+
+```bash
+wlmatrix --color list      # print the palettes and their aliases
+wlmatrix --color blue      # try one
+```
+
+Custom colors, anywhere a palette name is accepted:
+
+```bash
+wlmatrix --color '#ff6600'            # trail color; head derived halfway to white
+wlmatrix --color '#ffd2d2/#ff2828'    # explicit head/trail pair, for full control
+```
+
+An unknown `--color` value is an error rather than a silent fall back to green.
 
 ### CLI overrides
 
@@ -332,7 +360,10 @@ wlmatrix/
 ├── dist/
 │   ├── wl-screensaver         # idle daemon (bash) → ~/.local/bin/
 │   ├── wl-screensaver.service # systemd user unit → ~/.config/systemd/user/
-│   └── config.toml            # default config → ~/.config/wlmatrix/
+│   ├── config.toml            # default config → ~/.config/wlmatrix/
+│   └── macos/                 # .app bundle: Info.plist, icon, make-app.sh
+├── docs/                    # demo GIFs/stills (all rendered by --gif / --shot)
+├── .github/workflows/       # CI: cross-platform release builds
 ├── README.md
 └── LICENSE
 ```

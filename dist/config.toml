@@ -44,7 +44,13 @@ font_size = 26
 speed_min = 6
 speed_max = 24
 
-# Color theme: green | amber | cyan | red | purple | white | "#RRGGBB"
+# Color theme. Built-in palettes:
+#   green | blue | cyan | ice | purple | magenta | pink
+#   red | orange | amber | gold | lime | white
+# Or a custom color:
+#   "#RRGGBB"           the trail color; the bright head is derived from it
+#   "#RRGGBB/#RRGGBB"   an explicit head/trail pair, for full control
+# Run `wlmatrix --color list` to print the palettes and their aliases.
 color = "green"
 
 # Characters that rain:
