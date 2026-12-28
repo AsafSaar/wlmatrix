@@ -5,6 +5,10 @@
 # wl-screensaver daemon). 300000 = 5 minutes, 60000 = 1 minute.
 idle_ms = 300000
 
+# Fullscreen outputs: all = one window per detected monitor (default).
+# active = previous behavior, one compositor-selected fullscreen monitor.
+monitors = "all"
+
 # Visual style preset:
 #   classic = ASCII rain (default)
 #   neo     = the modern look: additive bloom + half-width katakana
