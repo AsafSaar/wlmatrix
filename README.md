@@ -273,6 +273,7 @@ style      = "classic" # classic (ASCII)  |  neo (bloom + katakana)
 glow       = false     # additive bloom on bright pixels
 depth      = 1         # parallax rain layers: 1 = flat, 2-3 = volumetric
 idle_ms    = 300000    # idle before it starts, in ms (300000 = 5 min)
+monitors   = "all"    # all detected monitors | active (one fullscreen window)
 fps        = 30         # animation frame rate
 font_size  = 26         # glyph size; bigger = sparser rain
 speed_min  = 6          # fall-speed range, rows/sec
@@ -292,6 +293,7 @@ mask_contrast  = 0.0    # dim rain outside the figure (0 = off; try 0.4–0.6)
 | `glow` | `false` | additive bloom (CPU, ~1/4-res) |
 | `depth` | `1` | parallax layers (1–4); far layers smaller/slower/dimmer |
 | `idle_ms` | `300000` | read by the daemon; ms before the saver starts |
+| `monitors` | `all` | `all` = one fullscreen window per detected monitor; `active` = one compositor-selected window |
 | `fps` | `30` | 1–240 |
 | `font_size` | `26` | pixels; controls rain density |
 | `speed_min` / `speed_max` | `6` / `24` | rows per second |
@@ -342,6 +344,24 @@ wlmatrix --config /path/to/other.toml
 
 Run `wlmatrix --help` for the full list.
 
+### Multiple monitors
+
+Fullscreen mode covers all detected monitors by default. Each display has its
+own animation grid and software surface; dismissing any window ends the entire
+screensaver session. To restore the original single-window behavior, either set
+`monitors = "active"` in the config or use the CLI override:
+
+```bash
+wlmatrix --monitors all       # all detected monitors (default)
+wlmatrix --monitors active    # one compositor-selected monitor
+```
+
+If no monitors are enumerated, wlmatrix falls back to one compositor-selected
+window. The Windows `.scr` Settings-dialog preview (`/p`) remains a single
+embedded window, and `--shot` / `--gif` are unaffected by the monitor option.
+The fullscreen behavior has been tested on two monitors under GNOME/Wayland;
+other desktop environments and platforms may handle fullscreen windows differently.
+
 ### Quick test without waiting
 
 ```bash
@@ -354,7 +374,9 @@ SAVER_IDLE_MS=5000 ~/.local/bin/wl-screensaver   # 5-second idle; Ctrl-C to stop
 
 ```
 wlmatrix/
-├── src/main.rs              # the renderer
+├── src/
+│   ├── main.rs              # the renderer
+│   └── multimonitor.rs      # fullscreen windows and monitor lifecycle
 ├── Cargo.toml
 ├── install.sh               # build + install + enable everything
 ├── dist/

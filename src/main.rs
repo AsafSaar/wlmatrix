@@ -29,7 +29,11 @@ use ab_glyph::{Font, FontVec, Glyph, Point, ScaleFont};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::monitor::MonitorHandle;
 use winit::window::{Fullscreen, Window, WindowId};
+
+mod multimonitor;
+use multimonitor::{FullscreenApp, MonitorMode};
 
 // Monospace font *family names* we prefer, in order. We query these against the
 // OS font database (fontdb) rather than hardcoding file paths, so this works on
@@ -55,6 +59,7 @@ const DEFAULT_CHARSET: &str =
 
 #[derive(Clone)]
 struct Config {
+    monitor_mode: MonitorMode,
     font_px: f32,
     fps: u64,
     speed_min: f32,
@@ -75,6 +80,7 @@ struct Config {
 impl Default for Config {
     fn default() -> Self {
         Config {
+            monitor_mode: MonitorMode::All,
             font_px: 26.0,
             fps: 30,
             speed_min: 6.0,
@@ -131,6 +137,11 @@ fn parse_config_text(text: &str, cfg: &mut Config) {
 /// Apply one setting (from the file or a CLI flag) onto `cfg`.
 fn apply_key(cfg: &mut Config, key: &str, val: &str) {
     match key {
+        "monitors" => {
+            if let Some(mode) = MonitorMode::parse(val) {
+                cfg.monitor_mode = mode;
+            }
+        }
         "fps" => {
             if let Ok(v) = val.parse::<u64>() {
                 cfg.fps = v.clamp(1, 240);
@@ -312,6 +323,8 @@ fn resolve_charset(s: &str) -> String {
 // ============================== rendering core ==============================
 
 // ---- tiny xorshift RNG (avoids a rand crate dependency) ----
+const BASE_SEED: u64 = 0x9E3779B97F4A7C15;
+
 struct Rng(u64);
 impl Rng {
     fn next_u64(&mut self) -> u64 {
@@ -359,7 +372,7 @@ type Surf = softbuffer::Surface<Rc<Window>, Rc<Window>>;
 /// One depth plane of rain. With depth > 1, far layers are smaller, slower and
 /// dimmer than near ones; the planes are composited back-to-front (additively).
 struct Layer {
-    glyphs: Vec<GlyphBmp>, // glyph cache at this layer's size
+    glyphs: Rc<Vec<GlyphBmp>>, // immutable glyph cache shared across displays
     cell_w: usize,
     cell_h: usize,
     cols: usize,
@@ -377,6 +390,7 @@ struct App {
     last: Instant,
     next_frame: Instant,
     inited_grid: bool,
+    grid_size: (usize, usize),
     start: Instant,
     // from Config:
     fps: u64,
@@ -386,7 +400,7 @@ struct App {
     trail: (u8, u8, u8),
     glow: bool,
     // hidden "operator view" image (None = plain rain):
-    mask: Option<MaskData>,
+    mask: Option<Rc<MaskData>>,
     mask_intensity: f32,
     mask_contrast: f32,
     ghost_weights: Vec<f32>, // per-cell mask luminance on the NEAR layer's grid
@@ -626,8 +640,16 @@ fn compute_ghost(mask: &MaskData, cols: usize, rows: usize, cell_w: usize, cell_
     out
 }
 
-impl App {
-    fn new(cfg: &Config) -> App {
+// Rasterization and mask decoding are independent of screen dimensions. Load
+// them once per fullscreen session, not once per monitor. The per-window
+// columns, ghost grids, time and random generator remain independent.
+struct RenderAssets {
+    layers: Vec<Layer>,
+    mask: Option<Rc<MaskData>>,
+}
+
+impl RenderAssets {
+    fn new(cfg: &Config) -> Self {
         let needs_cjk = cfg.charset.chars().any(|c| c as u32 > 0x2FF);
         let (font, covered) = load_font(&cfg.charset, &cfg.font_path);
         let charset = if needs_cjk && !covered {
@@ -648,7 +670,7 @@ impl App {
             };
             let (glyphs, cell_w, cell_h) = build_glyphs(&font, &charset, cfg.font_px * size);
             layers.push(Layer {
-                glyphs,
+                glyphs: Rc::new(glyphs),
                 cell_w,
                 cell_h,
                 cols: 0,
@@ -661,16 +683,36 @@ impl App {
 
         // Build the hidden-image mask now, while the rain `font` is still in scope
         // (text masks reuse it). `ghost_*` grids are sized in rebuild_grid.
-        let mask = load_mask(cfg, &font);
+        let mask = load_mask(cfg, &font).map(Rc::new);
+        Self { layers, mask }
+    }
+}
 
+impl App {
+    fn new(cfg: &Config) -> App {
+        Self::from_assets(cfg, &RenderAssets::new(cfg), BASE_SEED)
+    }
+
+    fn from_assets(cfg: &Config, assets: &RenderAssets, seed: u64) -> App {
+        let layers = assets.layers.iter().map(|layer| Layer {
+            glyphs: Rc::clone(&layer.glyphs),
+            cell_w: layer.cell_w,
+            cell_h: layer.cell_h,
+            cols: 0,
+            rows: 0,
+            columns: Vec::new(),
+            speed_scale: layer.speed_scale,
+            brightness: layer.brightness,
+        }).collect();
         App {
             window: None,
             surface: None,
             layers,
-            rng: Rng(0x9E3779B97F4A7C15),
+            rng: Rng(seed),
             last: Instant::now(),
             next_frame: Instant::now(),
             inited_grid: false,
+            grid_size: (0, 0),
             start: Instant::now(),
             fps: cfg.fps,
             speed_min: cfg.speed_min,
@@ -678,7 +720,7 @@ impl App {
             head: cfg.head,
             trail: cfg.trail,
             glow: cfg.glow,
-            mask,
+            mask: assets.mask.clone(),
             mask_intensity: cfg.mask_intensity,
             mask_contrast: cfg.mask_contrast,
             ghost_weights: Vec::new(),
@@ -715,7 +757,7 @@ impl App {
     /// Window attributes: fullscreen borderless normally, or — on Windows in
     /// screensaver-preview mode — a child window embedded in the Settings dialog's
     /// monitor thumbnail (`WS_CHILD`, confined to the parent's client area).
-    fn window_attributes(&self) -> winit::window::WindowAttributes {
+    fn window_attributes(&self, monitor: Option<MonitorHandle>) -> winit::window::WindowAttributes {
         let base = Window::default_attributes().with_title("wlmatrix");
         #[cfg(windows)]
         if let Some(hwnd) = self.parent_hwnd {
@@ -730,10 +772,33 @@ impl App {
                     .with_inner_size(winit::dpi::PhysicalSize::new(w, h));
             }
         }
-        base.with_fullscreen(Some(Fullscreen::Borderless(None)))
+        base.with_fullscreen(Some(Fullscreen::Borderless(monitor)))
+    }
+
+    /// Attach exactly one native window and its own softbuffer surface.
+    fn mount(&mut self, event_loop: &ActiveEventLoop, monitor: Option<MonitorHandle>) -> Result<WindowId, String> {
+        let attrs = self.window_attributes(monitor);
+        let window = Rc::new(event_loop.create_window(attrs)
+            .map_err(|err| format!("create_window: {err}"))?);
+        let context = softbuffer::Context::new(window.clone())
+            .map_err(|err| format!("softbuffer context: {err}"))?;
+        let surface = softbuffer::Surface::new(&context, window.clone())
+            .map_err(|err| format!("softbuffer surface: {err}"))?;
+        let id = window.id();
+        let size = window.inner_size();
+        self.window = Some(window.clone());
+        self.surface = Some(surface);
+        self.rebuild_grid(size.width.max(1) as usize, size.height.max(1) as usize);
+        let now = Instant::now();
+        self.last = now;
+        self.next_frame = now;
+        self.start = now;
+        window.request_redraw();
+        Ok(id)
     }
 
     fn rebuild_grid(&mut self, width: usize, height: usize) {
+        self.grid_size = (width, height);
         let (smin, smax) = (self.speed_min, self.speed_max);
         for li in 0..self.layers.len() {
             let cell_w = self.layers[li].cell_w;
@@ -760,7 +825,7 @@ impl App {
         }
         // Size the ghost to the NEAR (front) layer's grid. Extract its scalars
         // into a value before touching self.rng (disjoint-borrow dance).
-        let ghost = self.mask.as_ref().and_then(|mask| {
+        let ghost = self.mask.as_deref().and_then(|mask| {
             self.layers.last().map(|near| {
                 (
                     compute_ghost(mask, near.cols, near.rows, near.cell_w, near.cell_h),
@@ -825,14 +890,18 @@ impl App {
     }
 
     fn render(&mut self) {
-        let (Some(window), Some(surface)) = (self.window.as_ref(), self.surface.as_mut()) else {
-            return;
-        };
+        let Some(window) = self.window.as_ref() else { return };
         let size = window.inner_size();
         let (width, height) = (size.width as usize, size.height as usize);
         if width == 0 || height == 0 {
             return;
         }
+        // The compositor may reconfigure physical dimensions/scale after a
+        // fullscreen request. Always match the actual framebuffer dimensions.
+        if self.grid_size != (width, height) {
+            self.rebuild_grid(width, height);
+        }
+        let Some(surface) = self.surface.as_mut() else { return };
         if surface
             .resize(
                 NonZeroU32::new(size.width).unwrap(),
@@ -931,7 +1000,7 @@ fn render_layers(
                 buf,
                 width,
                 height,
-                &n.glyphs,
+                n.glyphs.as_slice(),
                 ghost_weights,
                 ghost_idx,
                 n.cell_w,
@@ -951,7 +1020,7 @@ fn render_layers(
             buf,
             width,
             height,
-            &layer.glyphs,
+            layer.glyphs.as_slice(),
             &layer.columns,
             layer.cell_w,
             layer.cell_h,
@@ -1168,18 +1237,11 @@ impl ApplicationHandler for App {
         if self.window.is_some() {
             return;
         }
-        let attrs = self.window_attributes();
-        let window = Rc::new(event_loop.create_window(attrs).expect("create_window"));
-        let context = softbuffer::Context::new(window.clone()).expect("sb context");
-        let surface = softbuffer::Surface::new(&context, window.clone()).expect("sb surface");
-        self.window = Some(window.clone());
-        self.surface = Some(surface);
-        let size = window.inner_size();
-        self.rebuild_grid(size.width.max(1) as usize, size.height.max(1) as usize);
-        self.last = Instant::now();
-        self.next_frame = Instant::now();
-        self.start = Instant::now();
-        window.request_redraw();
+        // This single-window handler remains the Windows /p preview path.
+        if let Err(err) = self.mount(event_loop, None) {
+            eprintln!("wlmatrix: {err}");
+            event_loop.exit();
+        }
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -1203,8 +1265,15 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::Resized(size) => {
-                if size.width > 0 && size.height > 0 {
+                if size.width > 0 && size.height > 0
+                    && self.grid_size != (size.width as usize, size.height as usize)
+                {
                     self.rebuild_grid(size.width as usize, size.height as usize);
+                }
+            }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                if let Some(window) = &self.window {
+                    window.request_redraw();
                 }
             }
             WindowEvent::RedrawRequested => {
@@ -1244,6 +1313,7 @@ OPTIONS:
     -h, --help              Show this help and exit
     -V, --version           Show version and exit
         --config <FILE>     Use a specific config file
+        --monitors <MODE>   all (default) | active (one fullscreen window)
         --fps <N>           Frames per second
         --font-size <PX>    Glyph size (bigger = sparser rain)
         --speed <MIN-MAX>   Fall speed range in rows/sec (e.g. 4-20)
@@ -1435,6 +1505,11 @@ fn main() {
                 return;
             }
             "--config" => i += 1, // value already consumed when locating the file
+            "--monitors" => {
+                let v = next_val(&args, &mut i, "--monitors requires all|active");
+                cfg.monitor_mode = MonitorMode::parse(&v)
+                    .unwrap_or_else(|| die("--monitors requires all|active"));
+            }
             "--fps" => {
                 let v = next_val(&args, &mut i, "--fps requires a number");
                 apply_key(&mut cfg, "fps", &v);
@@ -1509,8 +1584,13 @@ fn main() {
 fn run_fullscreen(cfg: &Config) {
     let event_loop = EventLoop::new().expect("event loop");
     event_loop.set_control_flow(ControlFlow::Poll);
-    let mut app = App::new(cfg);
-    let _ = event_loop.run_app(&mut app);
+    let mut app = FullscreenApp::new(cfg);
+    if let Err(err) = event_loop.run_app(&mut app) {
+        die(&format!("event loop: {err}"));
+    }
+    if let Some(err) = app.take_error() {
+        die(&err);
+    }
 }
 
 /// Windows screensaver (`.scr`) command-line handling. When wlmatrix is renamed
