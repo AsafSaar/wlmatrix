@@ -348,7 +348,9 @@ Run `wlmatrix --help` for the full list.
 
 Fullscreen mode covers all detected monitors by default. Each display has its
 own animation grid and software surface; dismissing any window ends the entire
-screensaver session. To restore the original single-window behavior, either set
+screensaver session. Rendering is CPU-based, so CPU usage generally increases
+with the number and resolution of displays. For lower CPU usage, select a single
+monitor by setting
 `monitors = "active"` in the config or use the CLI override:
 
 ```bash
@@ -356,7 +358,10 @@ wlmatrix --monitors all       # all detected monitors (default)
 wlmatrix --monitors active    # one compositor-selected monitor
 ```
 
-If no monitors are enumerated, wlmatrix falls back to one compositor-selected
+If a display cannot be opened, wlmatrix logs the failure, keeps the working
+windows running and retries missing displays at the next monitor check. If no
+fullscreen window can be opened or remains, the session exits with an error.
+If no monitors are enumerated at startup, wlmatrix falls back to one compositor-selected
 window. The Windows `.scr` Settings-dialog preview (`/p`) remains a single
 embedded window, and `--shot` / `--gif` are unaffected by the monitor option.
 The fullscreen behavior has been tested on two monitors under GNOME/Wayland;

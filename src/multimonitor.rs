@@ -53,6 +53,51 @@ fn desired_targets<T: Clone + Eq>(
     targets
 }
 
+/// Keep working screens (and their animation state) when another target fails
+/// to open. Failed targets remain missing, so the next refresh retries them.
+/// Remove stale targets even on partial failure, and fail only if none remain.
+fn reconcile_screens<T: Eq, S>(
+    screens: &mut Vec<S>,
+    desired: &[T],
+    target_of: impl Fn(&S) -> &T,
+    mut open: impl FnMut(&T) -> Result<S, String>,
+    mut report_failure: impl FnMut(&str),
+) -> Result<bool, String> {
+    let mut changed = false;
+    let mut failures = Vec::new();
+
+    // Open missing windows before dropping old ones.
+    for target in desired {
+        if screens.iter().any(|screen| target_of(screen) == target) {
+            continue;
+        }
+        match open(target) {
+            Ok(screen) => {
+                screens.push(screen);
+                changed = true;
+            }
+            Err(error) => {
+                report_failure(&error);
+                failures.push(error);
+            }
+        }
+    }
+
+    let before = screens.len();
+    screens.retain(|screen| desired.contains(target_of(screen)));
+    changed |= before != screens.len();
+
+    if screens.is_empty() {
+        let detail = failures.join("; ");
+        return Err(if detail.is_empty() {
+            "no fullscreen windows remain".to_string()
+        } else {
+            format!("no fullscreen windows remain: {detail}")
+        });
+    }
+    Ok(changed)
+}
+
 /// Give each live screen its own nonzero xorshift seed. The first screen
 /// retains the upstream seed and the headless PNG/GIF paths are unchanged.
 fn screen_seed(serial: u64) -> u64 {
@@ -108,38 +153,35 @@ impl FullscreenApp {
         };
         let current: Vec<_> = self.screens.iter().map(|screen| screen.target.clone()).collect();
         let desired = desired_targets(self.config.monitor_mode, detected, &current);
-        let mut changed = false;
-
-        // Open missing windows before dropping old ones. An unchanged monitor
-        // retains its exact animation state even if the enumeration order changes.
-        for target in &desired {
-            if current.contains(target) {
-                continue;
-            }
-            let description = match target {
-                Some(monitor) => {
-                    let size = monitor.size();
-                    let position = monitor.position();
-                    format!(
-                        "{}: {}x{} at ({}, {}), scale {:.2}",
-                        monitor.name().unwrap_or_else(|| "unnamed monitor".to_string()),
-                        size.width, size.height, position.x, position.y, monitor.scale_factor()
-                    )
-                }
-                None => "compositor-selected monitor".to_string(),
-            };
-            let mut app = App::from_assets(&self.config, &self.assets, screen_seed(self.next_serial));
-            let id = app.mount(event_loop, target.clone())
-                .map_err(|err| format!("cannot open {description}: {err}"))?;
-            self.next_serial = self.next_serial.wrapping_add(1);
-            eprintln!("wlmatrix: fullscreen on {description}");
-            self.screens.push(Screen { target: target.clone(), id, app });
-            changed = true;
-        }
-
-        let before = self.screens.len();
-        self.screens.retain(|screen| desired.contains(&screen.target));
-        changed |= before != self.screens.len();
+        let config = &self.config;
+        let assets = &self.assets;
+        let next_serial = &mut self.next_serial;
+        let changed = reconcile_screens(
+            &mut self.screens,
+            &desired,
+            |screen| &screen.target,
+            |target| {
+                let description = match target {
+                    Some(monitor) => {
+                        let size = monitor.size();
+                        let position = monitor.position();
+                        format!(
+                            "{}: {}x{} at ({}, {}), scale {:.2}",
+                            monitor.name().unwrap_or_else(|| "unnamed monitor".to_string()),
+                            size.width, size.height, position.x, position.y, monitor.scale_factor()
+                        )
+                    }
+                    None => "compositor-selected monitor".to_string(),
+                };
+                let mut app = App::from_assets(config, assets, screen_seed(*next_serial));
+                let id = app.mount(event_loop, target.clone())
+                    .map_err(|err| format!("cannot open {description}: {err}"))?;
+                *next_serial = (*next_serial).wrapping_add(1);
+                eprintln!("wlmatrix: fullscreen on {description}");
+                Ok(Screen { target: target.clone(), id, app })
+            },
+            |error| eprintln!("wlmatrix: {error}"),
+        )?;
 
         if changed {
             // Mapping/rearranging fullscreen windows may synthesize CursorMoved
@@ -276,6 +318,105 @@ mod tests {
         assert_eq!(changed, vec![Some(2), Some(3)]);
         assert!(changed.contains(&Some(2)));
         assert!(!changed.contains(&Some(1)));
+    }
+
+    #[test]
+    fn failed_first_monitor_does_not_prevent_later_monitors_opening() {
+        let mut screens: Vec<(i32, &str)> = Vec::new();
+        let mut failures = Vec::new();
+        let mut attempts = Vec::new();
+        let changed = reconcile_screens(
+            &mut screens, &[1, 2, 3], |screen| &screen.0,
+            |target| {
+                attempts.push(*target);
+                if *target == 1 { Err("cannot open 1".into()) }
+                else { Ok((*target, "new")) }
+            },
+            |error| failures.push(error.to_owned()),
+        ).unwrap();
+        assert!(changed);
+        assert_eq!(attempts, vec![1, 2, 3]);
+        assert_eq!(screens, vec![(2, "new"), (3, "new")]);
+        assert_eq!(failures, vec!["cannot open 1"]);
+    }
+
+    #[test]
+    fn failed_hotplug_retains_live_state_and_is_retried() {
+        let mut screens = vec![(1, "existing state")];
+        let mut failures = Vec::new();
+        let changed = reconcile_screens(
+            &mut screens, &[1, 2], |screen| &screen.0,
+            |target| Err(format!("cannot open {target}")),
+            |error| failures.push(error.to_owned()),
+        ).unwrap();
+        assert!(!changed);
+        assert_eq!(screens, vec![(1, "existing state")]);
+        assert_eq!(failures, vec!["cannot open 2"]);
+
+        let mut attempts = Vec::new();
+        let changed = reconcile_screens(
+            &mut screens, &[2, 1], |screen| &screen.0,
+            |target| {
+                attempts.push(*target);
+                Ok((*target, "recovered"))
+            },
+            |_| panic!("unexpected failure"),
+        ).unwrap();
+        assert!(changed);
+        assert_eq!(attempts, vec![2]);
+        assert_eq!(screens, vec![(1, "existing state"), (2, "recovered")]);
+    }
+
+    #[test]
+    fn partial_failure_still_removes_disconnected_screens() {
+        let mut screens = vec![(1, "disconnected"), (2, "working")];
+        let changed = reconcile_screens(
+            &mut screens, &[2, 3], |screen| &screen.0,
+            |_| Err("cannot open 3".into()),
+            |_| {},
+        ).unwrap();
+        assert!(changed);
+        assert_eq!(screens, vec![(2, "working")]);
+    }
+
+    #[test]
+    fn all_failed_on_startup_reports_each_failure_and_exits() {
+        let mut screens: Vec<i32> = Vec::new();
+        let mut failures = Vec::new();
+        let error = reconcile_screens(
+            &mut screens, &[1, 2], |screen| screen,
+            |target| Err(format!("cannot open {target}")),
+            |error| failures.push(error.to_owned()),
+        ).unwrap_err();
+        assert!(screens.is_empty());
+        assert_eq!(failures, vec!["cannot open 1", "cannot open 2"]);
+        assert!(error.contains("no fullscreen windows remain"));
+        assert!(error.contains("cannot open 1"));
+        assert!(error.contains("cannot open 2"));
+    }
+
+    #[test]
+    fn last_live_screen_disconnected_and_replacement_fails() {
+        let mut screens = vec![1];
+        let error = reconcile_screens(
+            &mut screens, &[2], |screen| screen,
+            |_| Err("cannot open 2".into()),
+            |_| {},
+        ).unwrap_err();
+        assert!(screens.is_empty());
+        assert!(error.contains("cannot open 2"));
+    }
+
+    #[test]
+    fn active_mode_single_window_failure_is_fatal() {
+        let mut screens: Vec<Option<i32>> = Vec::new();
+        let error = reconcile_screens(
+            &mut screens, &[None], |screen| screen,
+            |_| Err("cannot open compositor-selected monitor".into()),
+            |_| {},
+        ).unwrap_err();
+        assert!(screens.is_empty());
+        assert!(error.contains("cannot open compositor-selected monitor"));
     }
 
     #[test]
